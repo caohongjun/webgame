@@ -1,0 +1,78 @@
+---
+import Base from '../layouts/Base.astro';
+import PizzaMark from '../components/PizzaMark.vue';
+---
+<Base
+  title="JOJO Fun Games"
+  description="Small games you can open and play. First up: Pizza Doodle."
+>
+  <main class="home">
+    <h1>JOJO Fun Games</h1>
+    <p class="lede">Small games you can open and play.</p>
+    <div class="grid">
+      <a class="card" href="/pizza-doodle">
+        <PizzaMark client:load />
+        <span>Pizza Doodle</span>
+      </a>
+    </div>
+  </main>
+</Base>
+
+<style>
+  .home {
+    width: min(880px, calc(100% - 32px));
+    margin: 0 auto;
+    padding: 56px 0 72px;
+  }
+
+  h1 {
+    text-align: center;
+    font-size: clamp(42px, 7vw, 68px);
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    line-height: 0.95;
+  }
+
+  .lede {
+    margin-top: 10px;
+    text-align: center;
+    color: #666;
+    font-size: 1.05rem;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin-top: 36px;
+  }
+
+  .card {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-height: 132px;
+    padding: 14px 18px 14px 14px;
+    border: 1.5px solid #ececec;
+    border-radius: 18px;
+    background: #fff;
+    color: #161616;
+    text-decoration: none;
+    font-size: clamp(26px, 3vw, 34px);
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1;
+  }
+
+  .card:hover { border-color: #161616; }
+
+  .card:focus-visible {
+    outline: 3px solid #161616;
+    outline-offset: 3px;
+  }
+
+  @media (max-width: 640px) {
+    .home { padding-top: 36px; }
+    .grid { grid-template-columns: 1fr; }
+  }
+</style>

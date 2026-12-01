@@ -1,0 +1,88 @@
+/** Pizza circle, in units of the square canvas (0–1). */
+export const PIZZA_RADIUS = 0.445;
+
+/** Sauce width as a fraction of the pizza diameter. */
+export const WIDTH_MIN = 0.02;
+export const WIDTH_MAX = 0.04;
+export const WIDTH_TAP = 0.03;
+
+export type Dab = {
+  x: number;
+  y: number;
+  w: number;
+  shine?: boolean;
+};
+
+export type Stroke = {
+  segments: Dab[][];
+};
+
+export function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+export function insidePizza(x: number, y: number) {
+  const dx = x - 0.5;
+  const dy = y - 0.5;
+  return dx * dx + dy * dy <= PIZZA_RADIUS * PIZZA_RADIUS;
+}
+
+/** First point where the segment crosses the pizza edge. */
+export function circleHit(
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+): { x: number; y: number } {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const fx = from.x - 0.5;
+  const fy = from.y - 0.5;
+  const a = dx * dx + dy * dy;
+  if (a < 1e-12) return { x: to.x, y: to.y };
+  const b = 2 * (fx * dx + fy * dy);
+  const c = fx * fx + fy * fy - PIZZA_RADIUS * PIZZA_RADIUS;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return { x: to.x, y: to.y };
+  const root = Math.sqrt(disc);
+  const times = [(-b - root) / (2 * a), (-b + root) / (2 * a)].filter(
+    (t) => t >= 0 && t <= 1,
+  );
+  if (!times.length) return { x: to.x, y: to.y };
+  const t = Math.min(...times);
+  return { x: from.x + dx * t, y: from.y + dy * t };
+}
+
+export function widthForSpeed(pxPerMs: number) {
+  const slow = 0.18;
+  const fast = 1.35;
+  const t = clamp((pxPerMs - slow) / (fast - slow), 0, 1);
+  const eased = t * t * (3 - 2 * t);
+  return WIDTH_MAX - (WIDTH_MAX - WIDTH_MIN) * eased;
+}
+
+export function pizzaMetrics(size: number) {
+  return {
+    cx: size / 2,
+    cy: size / 2,
+    r: size * PIZZA_RADIUS,
+  };
+}
+
+/** Points after `from`, ending at `to`, spaced for overlapping sauce dabs. */
+export function samplesBetween(from: Dab, to: Dab, spacing: number): Dab[] {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const distance = Math.hypot(dx, dy);
+  if (distance <= spacing) return [{ ...to }];
+  const steps = Math.ceil(distance / spacing);
+  const samples: Dab[] = [];
+  for (let i = 1; i <= steps; i += 1) {
+    const t = i / steps;
+    samples.push({
+      x: from.x + dx * t,
+      y: from.y + dy * t,
+      w: from.w + (to.w - from.w) * t,
+      shine: t === 1 ? to.shine : undefined,
+    });
+  }
+  return samples;
+}
