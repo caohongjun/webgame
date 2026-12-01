@@ -2,9 +2,9 @@
 export const PIZZA_RADIUS = 0.445;
 
 /** Sauce width as a fraction of the pizza diameter. */
-export const WIDTH_MIN = 0.02;
-export const WIDTH_MAX = 0.04;
-export const WIDTH_TAP = 0.03;
+export const WIDTH_MIN = 0.015;
+export const WIDTH_MAX = 0.030;
+export const WIDTH_TAP = 0.023;
 
 export type Dab = {
   x: number;

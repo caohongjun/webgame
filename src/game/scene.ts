@@ -1,36 +1,62 @@
 import * as THREE from 'three';
 import { WIDTH_TAP, widthForSpeed } from './geometry';
 import { mulberry32 } from './random';
+import { SAUCE_REFERENCE_DIAMETER, sauceGeometry, type SaucePoint } from './sauce';
 
-const TEXTURE_SIZE = 1024;
+const SAUCE_CAPACITY = 20.8;
+const POOL_DELAY_MS = 110;
+const POOL_GROWTH_MS = 340;
+const VIEW_TARGET_Y = 0.08;
+const VIEW_DISTANCE = 5.35;
+const MIN_ELEVATION = Math.PI / 6;
+const MAX_ELEVATION = Math.PI / 2;
+const PLATE_RADIUS = 1.63;
+const SURFACE_SAMPLES_PER_UNIT = 250;
+const SURFACE_GRID_WIDTH = 2 * Math.ceil(PLATE_RADIUS * SURFACE_SAMPLES_PER_UNIT) + 1;
 
-type Dab = { u: number; v: number; w: number; shine: boolean };
-type Stroke = { segments: Dab[][] };
+type SauceSegment = { mesh: THREE.Mesh; points: SaucePoint[] };
+type SceneMode = 'idle' | 'draw' | 'rotate';
+export type SqueezePosition = { x: number; y: number; tiltLeft: boolean };
 
 export class PizzaScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera: THREE.PerspectiveCamera;
   private readonly raycaster = new THREE.Raycaster();
+  private readonly surfaceRaycaster = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0, -1, 0));
+  private readonly surfaceHeights = new Map<number, number>();
+  private readonly tablePlane = new THREE.Plane(new THREE.Vector3(0, 1, 0));
+  private readonly tablePoint = new THREE.Vector3();
   private readonly pointer = new THREE.Vector2();
-  private readonly sauceCanvas = document.createElement('canvas');
-  private readonly sauceCtx: CanvasRenderingContext2D;
-  private readonly sauceTexture: THREE.CanvasTexture;
-  private readonly cheese: THREE.Mesh;
+  private readonly sauce = new THREE.Group();
+  private readonly sauceMaterial = new THREE.MeshPhysicalMaterial({
+    color: 0xb62217,
+    roughness: 0.36,
+    clearcoat: 0.46,
+    clearcoatRoughness: 0.28,
+    vertexColors: true,
+  });
+  private readonly dirtySauce = new Set<SauceSegment>();
+  private readonly drawingSurfaces: THREE.Mesh[];
   private readonly observer: ResizeObserver;
 
-  private strokes: Stroke[] = [];
-  private active: Stroke | null = null;
   private pointerId: number | null = null;
-  private lastDab: Dab | null = null;
+  private activeSauce: SauceSegment | null = null;
+  private poolDelay: number | undefined;
+  private poolFrame: number | undefined;
   private lastWidth = WIDTH_TAP;
   private lastClient: { x: number; y: number; t: number } | null = null;
-  private playing = false;
-  private ink = false;
+  private mode: SceneMode = 'idle';
+  private sauceRemaining = SAUCE_CAPACITY;
+  private azimuth = 0;
+  private elevation = MAX_ELEVATION;
+  private completedAspect: number | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
-    private readonly onInk: (hasInk: boolean) => void,
+    pizzaImage: HTMLImageElement,
+    private readonly onSauceChange: (remainingFraction: number) => void,
+    private readonly onSqueeze: (position: SqueezePosition | null) => void,
   ) {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -45,22 +71,10 @@ export class PizzaScene {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setClearColor(0x8d5e40);
 
-    this.sauceCanvas.width = TEXTURE_SIZE;
-    this.sauceCanvas.height = TEXTURE_SIZE;
-    const ctx = this.sauceCanvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas unavailable');
-    this.sauceCtx = ctx;
-    this.clipSauce();
-
-    this.sauceTexture = new THREE.CanvasTexture(this.sauceCanvas);
-    this.sauceTexture.colorSpace = THREE.SRGBColorSpace;
-    this.sauceTexture.anisotropy = 4;
-
     this.camera = new THREE.PerspectiveCamera(34, 1, 0.1, 40);
-    this.camera.position.set(0, 2.85, 3.55);
-    this.camera.lookAt(0, 0.08, 0);
+    this.updateCamera();
 
-    this.cheese = this.buildWorld();
+    this.drawingSurfaces = this.buildWorld(pizzaImage);
     this.observer = new ResizeObserver(() => this.resize());
   }
 
@@ -71,6 +85,7 @@ export class PizzaScene {
     this.canvas.addEventListener('pointercancel', this.onUp);
     this.canvas.addEventListener('lostpointercapture', this.onLostCapture);
     this.canvas.addEventListener('contextmenu', this.onMenu);
+    this.canvas.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('blur', this.finishStroke);
     document.addEventListener('visibilitychange', this.onHide);
     this.observer.observe(this.canvas);
@@ -86,34 +101,38 @@ export class PizzaScene {
     this.canvas.removeEventListener('pointercancel', this.onUp);
     this.canvas.removeEventListener('lostpointercapture', this.onLostCapture);
     this.canvas.removeEventListener('contextmenu', this.onMenu);
+    this.canvas.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('blur', this.finishStroke);
     document.removeEventListener('visibilitychange', this.onHide);
+    this.clearSauce();
+    this.sauceMaterial.dispose();
+    this.scene.traverse((object) => {
+      if (object instanceof THREE.Mesh) {
+        object.geometry.dispose();
+        object.material.map?.dispose();
+        object.material.dispose();
+      }
+      if (object instanceof THREE.DirectionalLight) object.shadow.dispose();
+    });
     this.renderer.dispose();
-    this.sauceTexture.dispose();
   }
 
-  start() {
-    this.playing = true;
-  }
-
-  undo() {
+  setMode(mode: SceneMode) {
     this.finishStroke();
-    this.strokes.pop();
-    this.redrawSauce();
-    this.publishInk();
-    this.render();
+    this.mode = mode;
+    const { clientWidth, clientHeight } = this.canvas;
+    this.completedAspect = mode === 'rotate' && clientWidth && clientHeight ? clientWidth / clientHeight : null;
   }
 
   clear() {
-    this.finishStroke();
-    this.strokes = [];
-    this.redrawSauce();
-    this.publishInk();
+    this.setMode('idle');
+    this.sauceRemaining = SAUCE_CAPACITY;
+    this.azimuth = 0;
+    this.elevation = MAX_ELEVATION;
+    this.updateCamera();
+    this.clearSauce();
     this.render();
-  }
-
-  get canUndo() {
-    return this.strokes.length > 0 || this.active !== null;
+    this.onSauceChange(1);
   }
 
   async exportPng(): Promise<Blob> {
@@ -123,8 +142,7 @@ export class PizzaScene {
     const height = Math.max(1, Math.round(width * (cssHeight / Math.max(cssWidth, 1))));
     this.renderer.setPixelRatio(1);
     this.renderer.setSize(width, height, false);
-    this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
+    this.framePizza(width, height);
     this.render();
     const blob = await new Promise<Blob | null>((resolve) => {
       this.canvas.toBlob((result) => resolve(result), 'image/png');
@@ -134,7 +152,7 @@ export class PizzaScene {
     return blob;
   }
 
-  private buildWorld() {
+  private buildWorld(pizzaImage: HTMLImageElement) {
     const hemi = new THREE.HemisphereLight(0xfff6ea, 0x8a5a3a, 1.15);
     const ambient = new THREE.AmbientLight(0xfff3e4, 0.35);
     const key = new THREE.DirectionalLight(0xfffaf3, 2.4);
@@ -163,40 +181,40 @@ export class PizzaScene {
     plate.castShadow = true;
     this.scene.add(plate);
 
-    const crustMat = new THREE.MeshStandardMaterial({ color: 0xd7a04a, roughness: 0.72 });
-    const crust = new THREE.Mesh(new THREE.TorusGeometry(1.08, 0.12, 28, 140), crustMat);
-    crust.rotation.x = Math.PI / 2;
-    crust.position.y = 0.2;
-    crust.castShadow = true;
-
-    const sauce = new THREE.Mesh(
-      new THREE.CircleGeometry(1.05, 96),
-      new THREE.MeshStandardMaterial({ color: 0xc43724, roughness: 0.58 }),
+    const pizzaTexture = new THREE.Texture(pizzaImage);
+    pizzaTexture.colorSpace = THREE.SRGBColorSpace;
+    pizzaTexture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    pizzaTexture.needsUpdate = true;
+    const pizza = new THREE.Mesh(
+      pizzaGeometry(pizzaImage),
+      new THREE.MeshBasicMaterial({ map: pizzaTexture, vertexColors: true, toneMapped: false, alphaTest: 0.45 }),
     );
-    sauce.geometry.rotateX(-Math.PI / 2);
-    sauce.position.y = 0.29;
+    pizza.castShadow = true;
 
-    const cheeseGeo = cheeseGeometry(1.02);
-    const cheese = new THREE.Mesh(cheeseGeo, cheeseMaterial());
-    cheese.castShadow = true;
-    cheese.position.y = 0.305;
+    this.scene.add(pizza, this.sauce);
+    return [pizza, plate];
+  }
 
-    const ketchup = new THREE.Mesh(
-      cheeseGeo.clone(),
-      new THREE.MeshBasicMaterial({
-        map: this.sauceTexture,
-        transparent: true,
-        depthWrite: false,
-        toneMapped: false,
-      }),
+  private updateCamera() {
+    const vertical = Math.sin(this.elevation);
+    const horizontal = Math.cos(this.elevation);
+    const x = Math.sin(this.azimuth);
+    const z = Math.cos(this.azimuth);
+    this.camera.position.set(
+      VIEW_DISTANCE * horizontal * x,
+      VIEW_TARGET_Y + VIEW_DISTANCE * vertical,
+      VIEW_DISTANCE * horizontal * z,
     );
-    ketchup.position.y = 0.312;
-    ketchup.raycast = () => undefined;
+    this.camera.up.set(-x * vertical, horizontal, -z * vertical);
+    this.camera.lookAt(0, VIEW_TARGET_Y, 0);
+  }
 
-    const pie = new THREE.Group();
-    pie.add(crust, sauce, cheese, ketchup);
-    this.scene.add(pie);
-    return cheese;
+  private rotate(azimuth: number, elevation: number) {
+    if (azimuth === 0 && elevation === 0) return;
+    this.azimuth = (this.azimuth + azimuth) % (2 * Math.PI);
+    this.elevation = THREE.MathUtils.clamp(this.elevation + elevation, MIN_ELEVATION, MAX_ELEVATION);
+    this.updateCamera();
+    this.render();
   }
 
   private resize = () => {
@@ -205,77 +223,130 @@ export class PizzaScene {
     if (width < 8 || height < 8) return;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height, false);
-    this.camera.aspect = width / height;
-    this.camera.updateProjectionMatrix();
+    this.framePizza(width, height);
     this.render();
   };
+
+  private framePizza(width: number, height: number) {
+    const aspect = width / height;
+    // Fit the drawing area even when the result controls change the canvas aspect.
+    const drawingAspect = this.completedAspect ?? aspect;
+    const baseFov = 34;
+    const baseSlope = Math.tan(THREE.MathUtils.degToRad(baseFov / 2));
+    const slope = baseSlope / Math.min(drawingAspect, 1) * Math.max(1, drawingAspect / aspect);
+    this.camera.aspect = aspect;
+    this.camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(slope));
+    this.camera.updateProjectionMatrix();
+  }
 
   private render() {
     this.renderer.render(this.scene, this.camera);
   }
 
-  private clipSauce() {
-    const ctx = this.sauceCtx;
-    ctx.beginPath();
-    ctx.arc(TEXTURE_SIZE / 2, TEXTURE_SIZE / 2, TEXTURE_SIZE / 2 - 2, 0, Math.PI * 2);
-    ctx.clip();
-  }
-
-  private redrawSauce() {
-    const ctx = this.sauceCtx;
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, TEXTURE_SIZE, TEXTURE_SIZE);
-    ctx.restore();
-    for (const stroke of this.strokes) {
-      for (const segment of stroke.segments) {
-        for (const dab of segment) this.stamp(dab);
-      }
+  private clearSauce() {
+    for (const child of this.sauce.children) {
+      if (child instanceof THREE.Mesh) child.geometry.dispose();
     }
-    this.sauceTexture.needsUpdate = true;
+    this.sauce.clear();
+    this.dirtySauce.clear();
+    this.surfaceHeights.clear();
   }
 
-  private stamp(dab: Dab) {
-    const radius = Math.max(2.2, (dab.w * TEXTURE_SIZE) / 2);
-    const x = dab.u * TEXTURE_SIZE;
-    const y = (1 - dab.v) * TEXTURE_SIZE;
-    const ctx = this.sauceCtx;
-    const body = ctx.createRadialGradient(x - radius * 0.28, y - radius * 0.32, radius * 0.1, x, y, radius);
-    body.addColorStop(0, '#ff734f');
-    body.addColorStop(0.5, '#e43324');
-    body.addColorStop(1, '#9d1d14');
-    ctx.fillStyle = body;
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
-    if (!dab.shine) return;
-    ctx.fillStyle = 'rgba(255, 236, 214, 0.8)';
-    ctx.beginPath();
-    ctx.ellipse(x - radius * 0.26, y - radius * 0.3, radius * 0.28, radius * 0.14, -0.6, 0, Math.PI * 2);
-    ctx.fill();
-  }
+  private surfaceHeight = (x: number, z: number) => {
+    if (x * x + z * z > PLATE_RADIUS ** 2) return 0;
+    const column = Math.round(x * SURFACE_SAMPLES_PER_UNIT);
+    const row = Math.round(z * SURFACE_SAMPLES_PER_UNIT);
+    const cell = row * SURFACE_GRID_WIDTH + column;
+    const cached = this.surfaceHeights.get(cell);
+    if (cached !== undefined) return cached;
 
-  private paintDabs(dabs: Dab[]) {
-    for (const dab of dabs) this.stamp(dab);
-    this.sauceTexture.needsUpdate = true;
+    this.surfaceRaycaster.ray.origin.set(column / SURFACE_SAMPLES_PER_UNIT, 1, row / SURFACE_SAMPLES_PER_UNIT);
+    const height = this.surfaceRaycaster.intersectObjects(this.drawingSurfaces, false)[0]?.point.y ?? 0;
+    this.surfaceHeights.set(cell, height);
+    return height;
+  };
+
+  private renderSauce() {
+    for (const { mesh, points } of this.dirtySauce) {
+      mesh.geometry.dispose();
+      mesh.geometry = sauceGeometry(points, this.surfaceHeight);
+    }
+    this.dirtySauce.clear();
     this.render();
+  }
+
+  private createSauceSegment(): SauceSegment {
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), this.sauceMaterial);
+    this.sauce.add(mesh);
+    return { mesh, points: [] };
+  }
+
+  private setSauceRemaining(remaining: number) {
+    this.sauceRemaining = Math.max(0, remaining);
+    if (this.sauceRemaining === 0) this.finishStroke();
+    this.onSauceChange(this.sauceRemaining / SAUCE_CAPACITY);
+  }
+
+  private stopPool() {
+    window.clearTimeout(this.poolDelay);
+    if (this.poolFrame !== undefined) window.cancelAnimationFrame(this.poolFrame);
+    this.poolDelay = undefined;
+    this.poolFrame = undefined;
+  }
+
+  private schedulePool(point: SaucePoint) {
+    this.stopPool();
+    this.poolDelay = window.setTimeout(() => {
+      this.poolDelay = undefined;
+      const available = this.sauceRemaining;
+      const targetWidth = Math.max(point.w * 1.25, WIDTH_TAP * 1.28);
+      // Charge for the added area of the same drop as it spreads.
+      const fullCost = (targetWidth ** 2 - point.w ** 2) / point.w;
+      const limit = Math.min(fullCost, available);
+      const start = performance.now();
+      let pool: SauceSegment | undefined;
+      const grow = (now: number) => {
+        this.poolFrame = undefined;
+        const progress = THREE.MathUtils.clamp((now - start) / POOL_GROWTH_MS, 0, 1);
+        const deposited = Math.min(fullCost * progress * (2 - progress), limit);
+        if (deposited > 0) {
+          pool ??= this.createSauceSegment();
+          pool.points[0] = { ...point, w: Math.sqrt(point.w ** 2 + deposited * point.w) };
+          this.dirtySauce.add(pool);
+          this.setSauceRemaining(available - deposited);
+          this.renderSauce();
+        }
+        if (deposited < limit && progress < 1) this.poolFrame = window.requestAnimationFrame(grow);
+      };
+      this.poolFrame = window.requestAnimationFrame(grow);
+    }, POOL_DELAY_MS);
+  }
+
+  private moveBottle(event: PointerEvent) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = THREE.MathUtils.clamp(event.clientX - rect.left, 0, rect.width);
+    const y = THREE.MathUtils.clamp(event.clientY - rect.top, 0, rect.height);
+    this.onSqueeze({ x, y, tiltLeft: x > rect.width * 0.82 });
   }
 
   private locate(event: PointerEvent) {
     const rect = this.canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
-    this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+    const x = (event.clientX - rect.left) / rect.width;
+    const y = (event.clientY - rect.top) / rect.height;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+    this.pointer.set(2 * x - 1, 1 - 2 * y);
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hit = this.raycaster.intersectObject(this.cheese, false)[0];
-    if (!hit?.uv) return null;
-    return { u: hit.uv.x, v: hit.uv.y };
+    const hit = this.raycaster.intersectObjects(this.drawingSurfaces, false)[0]?.point;
+    const point = hit ?? this.raycaster.ray.intersectPlane(this.tablePlane, this.tablePoint);
+    return point ? { x: point.x, z: point.z } : null;
   }
 
   private onDown = (event: PointerEvent) => {
-    if (!this.playing || event.button !== 0 || this.pointerId !== null) return;
-    const point = this.locate(event);
-    if (!point) return;
+    if (this.mode === 'idle' || event.button !== 0 || this.pointerId !== null) return;
+    if (this.mode === 'draw' && this.sauceRemaining === 0) return;
+    const point = this.mode === 'draw' ? this.locate(event) : null;
+    if (this.mode === 'draw' && !point) return;
     this.pointerId = event.pointerId;
     try {
       this.canvas.setPointerCapture(event.pointerId);
@@ -283,23 +354,34 @@ export class PizzaScene {
       /* Some browsers reject capture for this event. */
     }
     event.preventDefault();
-    this.active = { segments: [] };
-    this.lastDab = null;
-    this.lastWidth = WIDTH_TAP;
-    this.lastClient = null;
-    this.addDab(point.u, point.v, WIDTH_TAP, event.timeStamp, event.clientX, event.clientY, true);
+    if (point) {
+      this.lastWidth = WIDTH_TAP;
+      this.moveBottle(event);
+      this.addDab(point, WIDTH_TAP, event);
+      this.renderSauce();
+    } else {
+      this.lastClient = { x: event.clientX, y: event.clientY, t: event.timeStamp };
+    }
   };
 
   private onMove = (event: PointerEvent) => {
-    if (!this.playing || event.pointerId !== this.pointerId || !this.active) return;
+    if (event.pointerId !== this.pointerId) return;
     event.preventDefault();
-    const samples = event.getCoalescedEvents?.() ?? [event];
-    for (const sample of samples) this.follow(sample);
+    if (this.mode === 'rotate' && this.lastClient) {
+      const speed = Math.PI * 2 / Math.max(1, Math.min(this.canvas.clientWidth, this.canvas.clientHeight));
+      this.rotate((this.lastClient.x - event.clientX) * speed, (event.clientY - this.lastClient.y) * speed * 0.6);
+      this.lastClient = { x: event.clientX, y: event.clientY, t: event.timeStamp };
+      return;
+    }
+    this.moveBottle(event);
+    const samples = event.getCoalescedEvents?.();
+    for (const sample of samples?.length ? samples : [event]) this.follow(sample);
+    if (this.dirtySauce.size) this.renderSauce();
   };
 
   private onUp = (event: PointerEvent) => {
     if (event.pointerId !== this.pointerId) return;
-    if (this.active) this.follow(event);
+    if (event.type === 'pointerup') this.onMove(event);
     this.finishStroke();
   };
 
@@ -312,20 +394,33 @@ export class PizzaScene {
     event.preventDefault();
   };
 
+  private onKeyDown = (event: KeyboardEvent) => {
+    if (this.mode !== 'rotate') return;
+    const step = Math.PI / 12;
+    switch (event.key) {
+      case 'ArrowLeft': this.rotate(step, 0); break;
+      case 'ArrowRight': this.rotate(-step, 0); break;
+      case 'ArrowUp': this.rotate(0, step / 2); break;
+      case 'ArrowDown': this.rotate(0, -step / 2); break;
+      default: return;
+    }
+    event.preventDefault();
+  };
+
   private onHide = () => {
     if (document.visibilityState === 'hidden') this.finishStroke();
   };
 
   private follow(event: PointerEvent) {
-    if (!this.active) return;
+    if (this.pointerId === null) return;
     const point = this.locate(event);
     if (!point) {
-      this.lastDab = null;
+      this.stopPool();
+      this.activeSauce = null;
       this.lastClient = { x: event.clientX, y: event.clientY, t: event.timeStamp };
       return;
     }
-    const width = this.widthFor(event);
-    this.addDab(point.u, point.v, width, event.timeStamp, event.clientX, event.clientY, false);
+    this.addDab(point, this.widthFor(event), event);
   }
 
   private widthFor(event: PointerEvent) {
@@ -336,76 +431,35 @@ export class PizzaScene {
     return this.lastWidth + (target - this.lastWidth) * 0.4;
   }
 
-  private addDab(
-    u: number,
-    v: number,
-    width: number,
-    time: number,
-    clientX: number,
-    clientY: number,
-    cap: boolean,
-  ) {
-    if (!this.active) return;
-    if (this.lastDab) {
-      const distance = Math.hypot(u - this.lastDab.u, v - this.lastDab.v) * TEXTURE_SIZE;
-      if (distance < 1.2) {
-        this.lastClient = { x: clientX, y: clientY, t: time };
-        return;
-      }
-    }
-    const dab: Dab = { u, v, w: width, shine: cap || !this.lastDab };
-    const fresh = this.samplesFrom(dab);
-    if (!fresh.length) return;
-    this.paintDabs(fresh);
-    this.lastDab = fresh[fresh.length - 1];
-    this.lastWidth = width;
-    this.lastClient = { x: clientX, y: clientY, t: time };
-    if (!this.ink) {
-      this.ink = true;
-      this.onInk(true);
-    }
-  }
+  private addDab(point: Pick<SaucePoint, 'x' | 'z'>, width: number, event: PointerEvent) {
+    const from = this.activeSauce?.points.at(-1);
+    this.lastClient = { x: event.clientX, y: event.clientY, t: event.timeStamp };
+    const cost = from ? Math.hypot(point.x - from.x, point.z - from.z) / SAUCE_REFERENCE_DIAMETER : width;
+    if (from && cost < 0.003) return;
 
-  private samplesFrom(dab: Dab) {
-    if (!this.active) return [];
-    if (!this.lastDab) {
-      this.active.segments.push([dab]);
-      return [dab];
-    }
-    const from = this.lastDab;
-    const spacing = Math.max(0.0035, ((from.w + dab.w) / 2) * 0.32);
-    const distance = Math.hypot(dab.u - from.u, dab.v - from.v);
-    const segment = this.active.segments[this.active.segments.length - 1];
-    if (distance <= spacing) {
-      segment.push(dab);
-      return [dab];
-    }
-    const steps = Math.ceil(distance / spacing);
-    const samples: Dab[] = [];
-    for (let i = 1; i <= steps; i += 1) {
-      const t = i / steps;
-      samples.push({
-        u: from.u + (dab.u - from.u) * t,
-        v: from.v + (dab.v - from.v) * t,
-        w: from.w + (dab.w - from.w) * t,
-        shine: t === 1,
-      });
-    }
-    segment.push(...samples);
-    return samples;
+    const fraction = Math.min(1, this.sauceRemaining / cost);
+    const dab: SaucePoint = from
+      ? {
+          x: from.x + (point.x - from.x) * fraction,
+          z: from.z + (point.z - from.z) * fraction,
+          w: from.w + (width - from.w) * fraction,
+        }
+      : { ...point, w: width * Math.sqrt(fraction) };
+    this.activeSauce ??= this.createSauceSegment();
+    this.activeSauce.points.push(dab);
+    this.dirtySauce.add(this.activeSauce);
+    this.lastWidth = dab.w;
+    this.setSauceRemaining(this.sauceRemaining - cost);
+    if (this.pointerId !== null) this.schedulePool(dab);
   }
 
   private finishStroke = () => {
-    if (this.pointerId === null && !this.active) return;
     const id = this.pointerId;
-    const stroke = this.active;
     this.pointerId = null;
-    this.active = null;
-    this.lastDab = null;
+    this.stopPool();
+    this.activeSauce = null;
     this.lastClient = null;
-    if (stroke && stroke.segments.some((segment) => segment.length > 0)) {
-      this.strokes.push(stroke);
-    }
+    if (id !== null && this.mode === 'draw') this.onSqueeze(null);
     if (id !== null && this.canvas.hasPointerCapture(id)) {
       try {
         this.canvas.releasePointerCapture(id);
@@ -414,12 +468,6 @@ export class PizzaScene {
       }
     }
   };
-
-  private publishInk() {
-    const has = this.strokes.some((stroke) => stroke.segments.some((segment) => segment.length > 0));
-    this.ink = has;
-    this.onInk(has);
-  }
 }
 
 function woodTexture() {
@@ -447,13 +495,14 @@ function woodTexture() {
 
 function plateGeometry() {
   const points = [
-    new THREE.Vector2(0.02, 0.03),
-    new THREE.Vector2(1.2, 0.04),
-    new THREE.Vector2(1.38, 0.07),
-    new THREE.Vector2(1.52, 0.13),
-    new THREE.Vector2(1.62, 0.17),
-    new THREE.Vector2(1.66, 0.14),
-    new THREE.Vector2(1.48, 0.02),
+    new THREE.Vector2(1.45, 0.024),
+    new THREE.Vector2(1.57, 0.068),
+    new THREE.Vector2(PLATE_RADIUS, 0.132),
+    new THREE.Vector2(1.60, 0.159),
+    new THREE.Vector2(1.52, 0.149),
+    new THREE.Vector2(1.36, 0.091),
+    new THREE.Vector2(1.20, 0.051),
+    new THREE.Vector2(0, 0.05),
   ];
   return new THREE.LatheGeometry(points, 96);
 }
@@ -466,55 +515,62 @@ function plateMaterial() {
   });
 }
 
-function cheeseGeometry(radius: number) {
-  const geometry = new THREE.CircleGeometry(radius, 96);
-  geometry.rotateX(-Math.PI / 2);
-  const position = geometry.attributes.position;
-  for (let i = 0; i < position.count; i += 1) {
-    const x = position.getX(i);
-    const z = position.getZ(i);
-    const bump = Math.sin(x * 14) * Math.cos(z * 12) * 0.012 + Math.sin((x + z) * 22) * 0.006;
-    position.setY(i, position.getY(i) + bump);
-  }
-  geometry.computeVertexNormals();
-  return geometry;
-}
-
-function cheeseMaterial() {
+function pizzaGeometry(image: HTMLImageElement) {
+  const maskSize = 256;
   const canvas = document.createElement('canvas');
-  canvas.width = 1024;
-  canvas.height = 1024;
-  const ctx = canvas.getContext('2d');
+  canvas.width = maskSize;
+  canvas.height = maskSize;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas unavailable');
-  const rand = mulberry32(0x43484545);
-  const base = ctx.createRadialGradient(480, 460, 20, 512, 512, 540);
-  base.addColorStop(0, '#ffe7b0');
-  base.addColorStop(0.75, '#f3cc62');
-  base.addColorStop(1, '#e4b348');
-  ctx.fillStyle = base;
-  ctx.fillRect(0, 0, 1024, 1024);
-  for (let i = 0; i < 700; i += 1) {
-    const x = rand() * 1024;
-    const y = rand() * 1024;
-    const radius = 1.5 + rand() * 3.5;
-    ctx.fillStyle = rand() > 0.5 ? 'rgba(255, 244, 214, 0.35)' : 'rgba(176, 120, 36, 0.22)';
-    ctx.fillRect(x, y, radius, radius);
+  ctx.drawImage(image, 0, 0, maskSize, maskSize);
+  const pixels = ctx.getImageData(0, 0, maskSize, maskSize).data;
+
+  // Follow the photo's outline and wrap the crust color down the side of the dough.
+  const profile = [
+    { radius: 0, height: 0.187, uv: 0, light: 1 },
+    { radius: 0.78, height: 0.19, uv: 0.78, light: 1 },
+    { radius: 0.87, height: 0.225, uv: 0.87, light: 1 },
+    { radius: 0.94, height: 0.258, uv: 0.94, light: 1 },
+    { radius: 1, height: 0.18, uv: 0.993, light: 0.94 },
+    { radius: 0.99, height: 0.12, uv: 0.974, light: 0.76 },
+    { radius: 0.95, height: 0.055, uv: 0.945, light: 0.60 },
+  ];
+  const spokes = 128;
+  const vertices: number[] = [];
+  const uvs: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+
+  for (let spoke = 0; spoke < spokes; spoke += 1) {
+    const angle = (spoke / spokes) * Math.PI * 2;
+    const x = Math.cos(angle);
+    const z = Math.sin(angle);
+    let edge = 0.49;
+    for (; edge > 0.35; edge -= 1 / maskSize) {
+      const col = Math.floor((0.5 + x * edge) * maskSize);
+      const row = Math.floor((0.5 + z * edge) * maskSize);
+      if (pixels[(row * maskSize + col) * 4 + 3] >= 230) break;
+    }
+
+    const nextSpoke = (spoke + 1) % spokes;
+    const crustRise = Math.sin(angle * 9) * 0.009 + Math.sin(angle * 17 + 0.8) * 0.006;
+    for (const [ring, point] of profile.entries()) {
+      const radius = point.radius * edge * 2.56;
+      const height = point.height + crustRise * Math.max(0, (point.radius - 0.78) / 0.22);
+      vertices.push(x * radius, height, z * radius);
+      uvs.push(0.5 + x * edge * point.uv, 0.5 - z * edge * point.uv);
+      colors.push(point.light, point.light, point.light);
+      if (ring === profile.length - 1) continue;
+      const current = spoke * profile.length + ring;
+      const next = nextSpoke * profile.length + ring;
+      indices.push(current, next, current + 1, next, next + 1, current + 1);
+    }
   }
-  for (let i = 0; i < 28; i += 1) {
-    const angle = rand() * Math.PI * 2;
-    const dist = Math.sqrt(rand()) * 420;
-    const x = 512 + Math.cos(angle) * dist;
-    const y = 512 + Math.sin(angle) * dist;
-    const radius = 4 + rand() * 8;
-    const spot = ctx.createRadialGradient(x, y, 0, x, y, radius);
-    spot.addColorStop(0, 'rgba(150, 82, 28, 0.75)');
-    spot.addColorStop(1, 'rgba(150, 82, 28, 0)');
-    ctx.fillStyle = spot;
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  return new THREE.MeshStandardMaterial({ map: texture, roughness: 0.72, metalness: 0 });
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.setIndex(indices);
+  return geometry;
 }
