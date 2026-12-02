@@ -1,23 +1,22 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import pizzaPhoto from '../assets/pizza-cheese.webp';
 import { PizzaScene, type SqueezePosition } from '../game/scene';
+import { initLocale, translate } from '../i18n';
+
+initLocale();
 
 const FOLLOW_URL = 'https://x.com/intent/follow?screen_name=HongjunCao64592';
 const IMAGE_FILENAME = 'pizza-doodle.png';
-type ExportAction = 'download' | 'share';
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
-const dialogRef = ref<HTMLDialogElement | null>(null);
 const phase = ref<'ready' | 'drawing' | 'finished'>('ready');
 const remaining = ref(1);
 const squeeze = ref<SqueezePosition | null>(null);
 const loading = ref(true);
 const loadError = ref(false);
-const exporting = ref<ExportAction | null>(null);
-const exportError = ref<ExportAction | null>(null);
-const previewUrl = ref('');
-const shareUrl = ref('');
+const exporting = ref(false);
+const exportError = ref(false);
 const hasDrawing = computed(() => remaining.value < 1);
 const percentLeft = computed(() => remaining.value === 0 ? 0 : Math.max(1, Math.floor(remaining.value * 100)));
 
@@ -57,6 +56,8 @@ async function mountScene() {
   } finally {
     loading.value = false;
   }
+  await nextTick();
+  scene?.layout();
 }
 
 async function begin() {
@@ -76,16 +77,10 @@ async function finish() {
 }
 
 function startOver() {
-  exportError.value = null;
+  exportError.value = false;
   scene?.clear();
   hideBottle();
   void begin();
-}
-
-function releasePreview() {
-  if (!previewUrl.value) return;
-  URL.revokeObjectURL(previewUrl.value);
-  previewUrl.value = '';
 }
 
 function downloadImage(blob: Blob) {
@@ -102,46 +97,51 @@ function downloadImage(blob: Blob) {
   }
 }
 
-async function exportImage(action: ExportAction) {
-  const currentScene = scene;
-  const dialog = action === 'share' ? dialogRef.value : null;
-  if (!currentScene || phase.value !== 'finished' || exporting.value || dialogRef.value?.open) return;
-  if (action === 'share' && !dialog) return;
+function shareOnX() {
+  if (phase.value !== 'finished' || exporting.value) return;
+  const intent = new URL('https://x.com/intent/tweet');
+  intent.searchParams.set('text', '#PizzaDoodle\n');
+  intent.searchParams.set('url', window.location.origin + window.location.pathname);
+  const link = document.createElement('a');
+  link.href = intent.href;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.click();
+}
 
-  exportError.value = null;
-  exporting.value = action;
+async function exportImage() {
+  const currentScene = scene;
+  if (!currentScene || phase.value !== 'finished' || exporting.value) return;
+
+  exportError.value = false;
+  exporting.value = true;
   try {
-    dialog?.showModal();
     if (new URLSearchParams(window.location.search).get('save') === 'fail') {
       throw new Error('Save failed');
     }
     const blob = await currentScene.exportPng();
     if (scene !== currentScene) return;
-    if (action === 'download') downloadImage(blob);
-    else if (dialog?.open) previewUrl.value = URL.createObjectURL(blob);
+    downloadImage(blob);
   } catch {
-    exportError.value = action;
+    exportError.value = true;
   } finally {
-    exporting.value = null;
+    exporting.value = false;
   }
 }
 
 onMounted(() => {
-  const intent = new URL('https://x.com/intent/tweet');
-  intent.searchParams.set('text', 'I made this with Pizza Doodle!');
-  const { origin, pathname, protocol } = window.location;
-  if (!import.meta.env.DEV && protocol === 'https:') {
-    intent.searchParams.set('url', origin + pathname);
-  }
-  shareUrl.value = intent.href;
   void mountScene();
+});
+
+watch(phase, async () => {
+  await nextTick();
+  scene?.layout();
 });
 
 onBeforeUnmount(() => {
   scene?.destroy();
   scene = null;
   hideBottle();
-  releasePreview();
 });
 </script>
 
@@ -152,16 +152,16 @@ onBeforeUnmount(() => {
         ref="canvasRef"
         :class="{ 'can-rotate': phase === 'finished' }"
         :tabindex="phase === 'finished' ? 0 : -1"
-        :aria-label="phase === 'finished' ? 'Finished pizza. Use arrow keys to rotate.' : 'Pizza drawing canvas'"
+        :aria-label="phase === 'finished' ? translate('canvasFinished') : translate('canvasDrawing')"
       ></canvas>
-      <div v-if="loading" class="pie-loading" role="status">Loading pizza…</div>
+      <div v-if="loading" class="pie-loading" role="status">{{ translate('loading') }}</div>
       <div v-else-if="loadError" class="pie-error">
-        <p>Pizza didn’t load.</p>
-        <button type="button" class="pill" @click="mountScene">Retry</button>
+        <p>{{ translate('loadError') }}</p>
+        <button type="button" class="pill" @click="mountScene">{{ translate('retry') }}</button>
       </div>
       <template v-if="phase === 'drawing'">
-        <span v-if="remaining > 0" class="screen-reader-only">Ketchup remaining {{ percentLeft }}%</span>
-        <p v-else class="playfield-note" role="status">Out of ketchup</p>
+        <span v-if="remaining > 0" class="screen-reader-only">{{ translate('ketchupRemaining', { n: percentLeft }) }}</span>
+        <p v-else class="playfield-note" role="status">{{ translate('outOfKetchup') }}</p>
         <Transition name="squeeze">
           <div
             v-if="squeeze"
@@ -177,84 +177,72 @@ onBeforeUnmount(() => {
           </div>
         </Transition>
       </template>
-      <p v-if="phase === 'finished' && exportError === 'download'" class="playfield-note" role="status">
-        Download failed. Try again.
+      <p v-if="phase === 'finished' && exportError" class="playfield-note" role="status">
+        {{ translate('downloadFailed') }}
       </p>
     </div>
 
     <div v-if="!loading && !loadError" class="controls">
-      <div v-if="phase === 'finished'" class="result-note">
-        <p>Drag to rotate</p>
-        <a :href="FOLLOW_URL" class="follow-link" target="_blank" rel="noopener noreferrer">
-          Follow on X
-        </a>
-      </div>
-
       <div v-if="phase === 'finished'" class="bar">
-        <button type="button" class="pill icon-button" aria-label="Reset" title="Reset" :disabled="exporting !== null" @click="startOver">
+        <button type="button" class="pill icon-button" :aria-label="translate('reset')" :title="translate('reset')" :disabled="exporting" @click="startOver">
           <span class="reset-icon" aria-hidden="true">↻</span>
         </button>
         <button
           type="button"
           class="pill icon-button"
-          aria-label="Download PNG"
-          title="Download PNG"
-          :disabled="exporting !== null"
-          :aria-busy="exporting === 'download'"
-          @click="exportImage('download')"
+          :aria-label="translate('downloadPng')"
+          :title="translate('downloadPng')"
+          :disabled="exporting"
+          :aria-busy="exporting"
+          @click="exportImage"
         >
-          <span class="download-icon" aria-hidden="true"></span>
+          <svg class="download-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 4v11" />
+            <path d="m7 10 5 5 5-5" />
+            <path d="M5 19h14" />
+          </svg>
         </button>
         <button
           type="button"
           class="pill primary icon-button share-button"
-          aria-label="Share on X"
-          title="Share on X"
-          :disabled="exporting !== null"
-          :aria-busy="exporting === 'share'"
-          @click="exportImage('share')"
+          :aria-label="translate('shareOnX')"
+          :title="translate('shareOnX')"
+          :disabled="exporting"
+          @click="shareOnX"
         >
           <span class="x-icon" aria-hidden="true">𝕏</span>
         </button>
       </div>
+      <div v-if="phase === 'finished'" class="result-note">
+        <p>{{ translate('dragToRotate') }}</p>
+        <a :href="FOLLOW_URL" class="follow-link" target="_blank" rel="noopener noreferrer">
+          {{ translate('followOnX') }}
+        </a>
+      </div>
       <div v-else class="bar">
-        <button v-if="phase === 'ready'" type="button" class="pill primary" @click="begin">Start</button>
+        <button v-if="phase === 'ready'" type="button" class="pill primary start" @click="begin">{{ translate('start') }}</button>
         <template v-else>
-          <button type="button" class="pill" :disabled="!hasDrawing" @click="startOver">Reset</button>
-          <button type="button" class="pill primary" :disabled="!hasDrawing" @click="finish">Done</button>
+          <button type="button" class="pill draw-reset" :disabled="!hasDrawing" @click="startOver">{{ translate('reset') }}</button>
+          <button type="button" class="pill primary draw-done" :disabled="!hasDrawing" @click="finish">{{ translate('done') }}</button>
         </template>
       </div>
     </div>
 
-    <dialog ref="dialogRef" class="preview" aria-labelledby="share-title" @close="releasePreview">
-      <form method="dialog" class="preview-header">
-        <h2 id="share-title">Share on X</h2>
-        <button type="submit" class="close" aria-label="Close share preview">×</button>
-      </form>
-      <img v-if="previewUrl" :src="previewUrl" alt="Your pizza drawing" />
-      <p v-if="previewUrl">Attach the PNG on X.</p>
-      <p v-else-if="exportError === 'share'" role="status">Image couldn’t load.</p>
-      <p v-else role="status">Preparing PNG…</p>
-      <div class="preview-actions">
-        <a v-if="previewUrl" :href="previewUrl" class="pill" :download="IMAGE_FILENAME">Download</a>
-        <a :href="shareUrl" class="pill primary" target="_blank" rel="noopener noreferrer">Open X</a>
-      </div>
-    </dialog>
   </div>
 </template>
 
 <style scoped>
 .stage {
+  position: relative;
   display: flex;
   flex: 1;
-  flex-direction: column;
   min-width: 0;
   background: #8d5e40;
 }
 
 .playfield {
-  position: relative;
-  flex: 1;
+  position: absolute;
+  inset: 0;
   min-height: 200px;
   overflow: hidden;
 }
@@ -296,14 +284,21 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
 }
 
 .controls {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 2;
   display: grid;
-  gap: 8px;
-  flex: none;
-  padding: 12px 12px max(14px, env(safe-area-inset-bottom));
-  background: #38251c;
-  color: #fff5e8;
+  gap: 14px;
+  padding: 18px 16px max(20px, env(safe-area-inset-bottom));
+  background: transparent;
+  color: #fff8ec;
   text-align: center;
+  pointer-events: none;
 }
+
+.controls > * { pointer-events: auto; }
 
 .result-note {
   display: flex;
@@ -311,22 +306,26 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   justify-content: center;
   align-items: center;
   column-gap: 12px;
-  font-size: 0.88rem;
+  font-size: 1rem;
+  font-weight: 700;
+  text-shadow: 0 1px 2px rgb(56 37 28 / 45%);
 }
 
 .follow-link {
   display: inline-flex;
   align-items: center;
-  min-height: 30px;
-  padding: 0 12px;
-  border: 1px solid #906e58;
+  min-height: 40px;
+  padding: 0 16px;
+  border: 1px solid #d7bb9f;
   border-radius: 999px;
-  color: #fff5e8;
-  font-weight: 560;
+  background: #fff8ec;
+  color: #38251c;
+  font-weight: 700;
   text-decoration: none;
+  text-shadow: none;
 }
 
-.follow-link:hover { background: #50372a; }
+.follow-link:hover { background: #fff; }
 
 .bar {
   display: flex;
@@ -339,68 +338,71 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 44px;
-  padding: 0 19px;
+  min-height: 46px;
+  padding: 0 28px;
   border: 1px solid #d7bb9f;
   border-radius: 999px;
   background: #fff8ec;
   color: #38251c;
+  font-size: 1.05rem;
   font-weight: 700;
   text-decoration: none;
   white-space: nowrap;
 }
 
 .primary {
-  min-width: 104px;
+  min-width: 168px;
   border-color: #a62d20;
   background: #a62d20;
   color: #fff;
 }
 
+.draw-reset {
+  min-width: clamp(112px, 30vw, 156px);
+  padding: 0 28px;
+}
+
+.draw-done {
+  min-width: clamp(168px, 46vw, 220px);
+  padding: 0 36px;
+}
+
+.start {
+  min-width: min(320px, 86vw);
+  min-height: 48px;
+  padding: 0 40px;
+  font-size: 1.32rem;
+}
+
 .pill:disabled { opacity: 0.55; }
 
 .icon-button {
-  width: clamp(60px, 19vw, 80px);
+  width: clamp(96px, 28vw, 148px);
+  min-height: 46px;
   padding: 0;
 }
 
-.share-button { min-width: 90px; }
+.share-button {
+  width: auto;
+  min-width: clamp(112px, 30vw, 156px);
+  padding: 0 28px;
+}
 
 .reset-icon,
 .x-icon {
   font-family: "Segoe UI Symbol", "Arial Unicode MS", sans-serif;
-  font-size: 24px;
+  font-size: 32px;
   line-height: 1;
 }
 
 .download-icon {
-  position: relative;
-  width: 20px;
-  height: 20px;
-  background: linear-gradient(currentColor, currentColor) center 1px / 2px 10px no-repeat;
-}
-
-.download-icon::before,
-.download-icon::after {
-  position: absolute;
-  border: 2px solid currentColor;
-  content: "";
-}
-
-.download-icon::before {
-  top: 5px;
-  left: 6px;
-  width: 8px;
-  height: 8px;
-  transform: rotate(45deg);
-  border-width: 0 2px 2px 0;
-}
-
-.download-icon::after {
-  inset: auto 1px 1px;
-  height: 6px;
-  border-top: 0;
-  border-radius: 0 0 3px 3px;
+  width: 30px;
+  height: 30px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .screen-reader-only {
@@ -509,50 +511,4 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   outline: 2px solid #fff5e8;
   outline-offset: 3px;
 }
-
-.preview {
-  width: min(420px, calc(100% - 28px));
-  max-height: calc(100% - 28px);
-  padding: 16px;
-  border: 0;
-  border-radius: 18px;
-  background: #fff8ec;
-  color: #38251c;
-}
-
-.preview::backdrop { background: rgb(0 0 0 / 58%); }
-
-.preview-header,
-.preview-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.preview-header {
-  justify-content: space-between;
-  margin-bottom: 10px;
-}
-
-.preview h2 { font-size: 1.2rem; }
-
-.close {
-  width: 44px;
-  height: 44px;
-  border: 0;
-  border-radius: 50%;
-  background: #f2e4d3;
-  font-size: 1.4rem;
-}
-
-.preview img {
-  display: block;
-  width: 100%;
-  max-height: 48dvh;
-  object-fit: contain;
-  border-radius: 10px;
-}
-
-.preview p { margin: 12px 0; }
-.preview-actions { justify-content: end; }
 </style>

@@ -1,11 +1,11 @@
 import * as THREE from 'three';
-import { WIDTH_TAP, widthForSpeed } from './geometry';
-import { mulberry32 } from './random';
+import { WIDTH_POOL, WIDTH_TAP, widthForSpeed } from './geometry';
 import { SAUCE_REFERENCE_DIAMETER, sauceGeometry, type SaucePoint } from './sauce';
 
 const SAUCE_CAPACITY = 20.8;
-const POOL_DELAY_MS = 110;
-const POOL_GROWTH_MS = 340;
+const POOL_DELAY_MS = 80;
+const POOL_GROWTH_MS = 520;
+const POOL_STEP_MS = 32;
 const VIEW_TARGET_Y = 0.08;
 const VIEW_DISTANCE = 5.35;
 const MIN_ELEVATION = Math.PI / 6;
@@ -117,11 +117,16 @@ export class PizzaScene {
     this.renderer.dispose();
   }
 
+  layout() {
+    this.resize();
+  }
+
   setMode(mode: SceneMode) {
     this.finishStroke();
     this.mode = mode;
     const { clientWidth, clientHeight } = this.canvas;
-    this.completedAspect = mode === 'rotate' && clientWidth && clientHeight ? clientWidth / clientHeight : null;
+    const viewHeight = Math.max(1, clientHeight - this.controlInset());
+    this.completedAspect = mode === 'rotate' && clientWidth && clientHeight ? clientWidth / viewHeight : null;
   }
 
   clear() {
@@ -142,7 +147,7 @@ export class PizzaScene {
     const height = Math.max(1, Math.round(width * (cssHeight / Math.max(cssWidth, 1))));
     this.renderer.setPixelRatio(1);
     this.renderer.setSize(width, height, false);
-    this.framePizza(width, height);
+    this.framePizza(width, height, false);
     this.render();
     const blob = await new Promise<Blob | null>((resolve) => {
       this.canvas.toBlob((result) => resolve(result), 'image/png');
@@ -168,9 +173,21 @@ export class PizzaScene {
     key.shadow.bias = -0.0008;
     this.scene.add(hemi, ambient, key);
 
+    const wood = woodTextures();
+    const maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    for (const texture of [wood.map, wood.roughnessMap, wood.bumpMap]) {
+      texture.anisotropy = maxAnisotropy;
+    }
     const table = new THREE.Mesh(
       new THREE.PlaneGeometry(40, 40),
-      new THREE.MeshStandardMaterial({ map: woodTexture(), roughness: 0.92, metalness: 0 }),
+      new THREE.MeshStandardMaterial({
+        map: wood.map,
+        roughnessMap: wood.roughnessMap,
+        bumpMap: wood.bumpMap,
+        bumpScale: 0.045,
+        roughness: 0.72,
+        metalness: 0,
+      }),
     );
     table.rotation.x = -Math.PI / 2;
     table.receiveShadow = true;
@@ -227,8 +244,16 @@ export class PizzaScene {
     this.render();
   };
 
-  private framePizza(width: number, height: number) {
-    const aspect = width / height;
+  private controlInset() {
+    const controls = this.canvas.closest('.stage')?.querySelector('.controls');
+    if (!(controls instanceof HTMLElement)) return 0;
+    return Math.min(this.canvas.clientHeight * 0.46, controls.getBoundingClientRect().height);
+  }
+
+  private framePizza(width: number, height: number, reserveControls = true) {
+    const inset = reserveControls ? this.controlInset() : 0;
+    const viewHeight = Math.max(1, height - inset);
+    const aspect = width / viewHeight;
     // Fit the drawing area even when the result controls change the canvas aspect.
     const drawingAspect = this.completedAspect ?? aspect;
     const baseFov = 34;
@@ -237,6 +262,8 @@ export class PizzaScene {
     this.camera.aspect = aspect;
     this.camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(slope));
     this.camera.updateProjectionMatrix();
+    if (inset > 0) this.camera.setViewOffset(width, viewHeight, 0, 0, width, height);
+    else this.camera.clearViewOffset();
   }
 
   private render() {
@@ -289,7 +316,7 @@ export class PizzaScene {
 
   private stopPool() {
     window.clearTimeout(this.poolDelay);
-    if (this.poolFrame !== undefined) window.cancelAnimationFrame(this.poolFrame);
+    window.clearTimeout(this.poolFrame);
     this.poolDelay = undefined;
     this.poolFrame = undefined;
   }
@@ -299,16 +326,16 @@ export class PizzaScene {
     this.poolDelay = window.setTimeout(() => {
       this.poolDelay = undefined;
       const available = this.sauceRemaining;
-      const targetWidth = Math.max(point.w * 1.25, WIDTH_TAP * 1.28);
+      const targetWidth = Math.max(point.w, WIDTH_POOL);
       // Charge for the added area of the same drop as it spreads.
-      const fullCost = (targetWidth ** 2 - point.w ** 2) / point.w;
+      const fullCost = Math.max(0, (targetWidth ** 2 - point.w ** 2) / point.w);
       const limit = Math.min(fullCost, available);
       const start = performance.now();
       let pool: SauceSegment | undefined;
       const grow = (now: number) => {
         this.poolFrame = undefined;
         const progress = THREE.MathUtils.clamp((now - start) / POOL_GROWTH_MS, 0, 1);
-        const deposited = Math.min(fullCost * progress * (2 - progress), limit);
+        const deposited = Math.min(fullCost * progress, limit);
         if (deposited > 0) {
           pool ??= this.createSauceSegment();
           pool.points[0] = { ...point, w: Math.sqrt(point.w ** 2 + deposited * point.w) };
@@ -316,9 +343,11 @@ export class PizzaScene {
           this.setSauceRemaining(available - deposited);
           this.renderSauce();
         }
-        if (deposited < limit && progress < 1) this.poolFrame = window.requestAnimationFrame(grow);
+        if (deposited < limit && progress < 1 && this.sauceRemaining > 0 && this.pointerId !== null) {
+          this.poolFrame = window.setTimeout(() => grow(performance.now()), POOL_STEP_MS);
+        }
       };
-      this.poolFrame = window.requestAnimationFrame(grow);
+      this.poolFrame = window.setTimeout(() => grow(performance.now()), POOL_STEP_MS);
     }, POOL_DELAY_MS);
   }
 
@@ -425,10 +454,13 @@ export class PizzaScene {
 
   private widthFor(event: PointerEvent) {
     if (!this.lastClient) return this.lastWidth;
-    const dt = Math.max(16, event.timeStamp - this.lastClient.t);
-    const speed = Math.hypot(event.clientX - this.lastClient.x, event.clientY - this.lastClient.y) / dt;
+    const elapsed = Math.max(1, event.timeStamp - this.lastClient.t);
+    const distance = Math.hypot(event.clientX - this.lastClient.x, event.clientY - this.lastClient.y);
+    // A pause belongs to the pool, not to the next flick.
+    const speed = distance / Math.min(elapsed, 42);
     const target = widthForSpeed(speed);
-    return this.lastWidth + (target - this.lastWidth) * 0.4;
+    const follow = Math.min(1, 0.84 + elapsed / 90);
+    return this.lastWidth + (target - this.lastWidth) * follow;
   }
 
   private addDab(point: Pick<SaucePoint, 'x' | 'z'>, width: number, event: PointerEvent) {
@@ -470,27 +502,105 @@ export class PizzaScene {
   };
 }
 
-function woodTexture() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 512;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas unavailable');
-  ctx.fillStyle = '#9a6846';
-  ctx.fillRect(0, 0, 512, 512);
-  const rand = mulberry32(0x574f4f44);
-  for (let i = 0; i < 40; i += 1) {
-    const y = rand() * 512;
-    const shade = 90 + Math.floor(rand() * 40);
-    ctx.fillStyle = `rgba(${shade}, ${Math.floor(shade * 0.62)}, ${Math.floor(shade * 0.38)}, 0.18)`;
-    ctx.fillRect(0, y, 512, 6 + rand() * 10);
+function woodTextures() {
+  const size = 1024;
+  const color = document.createElement('canvas');
+  const rough = document.createElement('canvas');
+  const bump = document.createElement('canvas');
+  for (const canvas of [color, rough, bump]) {
+    canvas.width = size;
+    canvas.height = size;
   }
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.wrapS = THREE.RepeatWrapping;
-  texture.wrapT = THREE.RepeatWrapping;
-  texture.repeat.set(2.5, 2.5);
-  return texture;
+  const ctx = color.getContext('2d');
+  const roughCtx = rough.getContext('2d');
+  const bumpCtx = bump.getContext('2d');
+  if (!ctx || !roughCtx || !bumpCtx) throw new Error('Canvas unavailable');
+
+  const boards = [
+    [168, 114, 72],
+    [142, 92, 56],
+    [156, 104, 64],
+    [128, 82, 48],
+  ];
+  const knots = [
+    { x: size * 0.22, y: size * 0.3, rx: 34, ry: 20 },
+    { x: size * 0.78, y: size * 0.72, rx: 28, ry: 17 },
+  ];
+  const colorData = ctx.createImageData(size, size);
+  const roughData = roughCtx.createImageData(size, size);
+  const bumpData = bumpCtx.createImageData(size, size);
+  const pixels = colorData.data;
+  const roughPixels = roughData.data;
+  const bumpPixels = bumpData.data;
+
+  for (let y = 0; y < size; y += 1) {
+    const board = Math.min(boards.length - 1, Math.floor((y / size) * boards.length));
+    const [baseRed, baseGreen, baseBlue] = boards[board];
+    const boardSpan = size / boards.length;
+    const edge = Math.min(y % boardSpan, boardSpan - (y % boardSpan));
+    const seam = edge < 2.4 ? 1 - edge / 2.4 : 0;
+    for (let x = 0; x < size; x += 1) {
+      const drift = Math.sin(x * 0.006 + board) * 4.5 + Math.sin(x * 0.021) * 1.4;
+      const gy = y + drift;
+      const grain = Math.sin(gy * 0.22 + board * 1.4);
+      const fine = Math.sin(gy * 1.15 + x * 0.01);
+      const blotch = Math.sin(x * 0.013 + board * 1.7) * Math.sin(y * 0.009 + 0.6);
+      const speck = woodHash(x, y) - 0.5;
+      const ray = woodHash(Math.floor(x / 2), Math.floor(y / 11) + board * 19) > 0.975 ? 0.55 : 0;
+      let knot = 0;
+      for (const item of knots) {
+        const dx = (x - item.x) / item.rx;
+        const dy = (y - item.y) / item.ry;
+        const distance = Math.hypot(dx, dy);
+        if (distance < 1.45) {
+          const falloff = 1 - distance / 1.45;
+          knot += falloff * (0.45 + 0.28 * Math.sin(distance * 16));
+        }
+      }
+      const late = Math.max(0, grain) * 18;
+      let red = baseRed + 10 + blotch * 14 - late + fine * 5 + speck * 16 - ray * 22 - knot * 46 - seam * 58;
+      let green = baseGreen + 4 + blotch * 9 - late * 0.72 + fine * 3 + speck * 10 - ray * 16 - knot * 32 - seam * 40;
+      let blue = baseBlue + blotch * 5 - late * 0.45 + fine * 2 + speck * 6 - ray * 10 - knot * 20 - seam * 26;
+      const index = (y * size + x) * 4;
+      pixels[index] = clampChannel(red);
+      pixels[index + 1] = clampChannel(green);
+      pixels[index + 2] = clampChannel(blue);
+      pixels[index + 3] = 255;
+      const roughValue = 168 + late * 0.7 + seam * 34 + ray * 12 - knot * 16 + speck * 10;
+      roughPixels[index] = roughPixels[index + 1] = roughPixels[index + 2] = clampChannel(roughValue);
+      roughPixels[index + 3] = 255;
+      const bumpValue = 132 - late * 0.85 - seam * 48 - knot * 28 + ray * 8 + fine * 3;
+      bumpPixels[index] = bumpPixels[index + 1] = bumpPixels[index + 2] = clampChannel(bumpValue);
+      bumpPixels[index + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(colorData, 0, 0);
+  roughCtx.putImageData(roughData, 0, 0);
+  bumpCtx.putImageData(bumpData, 0, 0);
+
+  const map = new THREE.CanvasTexture(color);
+  const roughnessMap = new THREE.CanvasTexture(rough);
+  const bumpMap = new THREE.CanvasTexture(bump);
+  for (const texture of [map, roughnessMap, bumpMap]) {
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    // The camera sits close over the plate, so a larger repeat keeps the grain
+    // sharp. The offset parks the texture seam outside that close view.
+    texture.repeat.set(5.5, 5.5);
+    texture.offset.set(0.75, 0.75);
+  }
+  map.colorSpace = THREE.SRGBColorSpace;
+  return { map, roughnessMap, bumpMap };
+}
+
+function woodHash(x: number, y: number) {
+  const value = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return value - Math.floor(value);
+}
+
+function clampChannel(value: number) {
+  return Math.max(0, Math.min(255, Math.round(value)));
 }
 
 function plateGeometry() {

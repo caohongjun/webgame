@@ -1,10 +1,11 @@
 /** Pizza circle, in units of the square canvas (0–1). */
 export const PIZZA_RADIUS = 0.445;
 
-/** Sauce width as a fraction of the pizza diameter. */
-export const WIDTH_MIN = 0.015;
-export const WIDTH_MAX = 0.030;
+/** Sauce width as a fraction of the reference diameter. */
+export const WIDTH_MIN = 0.014;
+export const WIDTH_MAX = 0.034;
 export const WIDTH_TAP = 0.023;
+export const WIDTH_POOL = 0.036;
 
 export type Dab = {
   x: number;

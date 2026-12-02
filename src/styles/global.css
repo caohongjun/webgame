@@ -1,7 +1,7 @@
 :root {
   color: #161616;
   background: #fff;
-  font-family: Outfit, "Avenir Next", "Segoe UI", sans-serif;
+  font-family: Outfit, "PingFang SC", "Hiragino Sans", "Noto Sans SC", "Hiragino Sans GB", "Noto Sans JP", "Apple SD Gothic Neo", "Noto Sans KR", "Segoe UI", sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
