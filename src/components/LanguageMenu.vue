@@ -1,18 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { LOCALES, initLocale, locale, setLocale, translate, type Locale } from '../i18n';
+import { LOCALES, initLocale, languagePreference, locale, setLocale, translate, type LanguagePreference } from '../i18n';
 
 initLocale();
 
 const open = ref(false);
 const root = ref<HTMLElement | null>(null);
 const currentLabel = computed(() => LOCALES.find((item) => item.id === locale.value)?.label ?? 'English');
+const languageOptions = computed(() => [
+  { id: 'auto' as const, label: translate('followBrowserLanguage') },
+  ...LOCALES,
+]);
 
 function toggle() {
   open.value = !open.value;
 }
 
-function choose(next: Locale) {
+function choose(next: LanguagePreference) {
   setLocale(next);
   open.value = false;
 }
@@ -52,16 +56,16 @@ onBeforeUnmount(() => {
       </svg>
     </button>
     <ul v-if="open" class="lang-menu" role="listbox" :aria-label="translate('language')">
-      <li v-for="item in LOCALES" :key="item.id">
+      <li v-for="item in languageOptions" :key="item.id">
         <button
           type="button"
           class="lang-option"
           role="option"
-          :class="{ selected: item.id === locale }"
-          :aria-selected="item.id === locale"
+          :class="{ selected: item.id === languagePreference }"
+          :aria-selected="item.id === languagePreference"
           @click="choose(item.id)"
         >
-          <span class="check" aria-hidden="true">{{ item.id === locale ? '✓' : '' }}</span>
+          <span class="check" aria-hidden="true">{{ item.id === languagePreference ? '✓' : '' }}</span>
           <span>{{ item.label }}</span>
         </button>
       </li>

@@ -2,10 +2,10 @@
 export const PIZZA_RADIUS = 0.445;
 
 /** Sauce width as a fraction of the reference diameter. */
-export const WIDTH_MIN = 0.014;
+export const WIDTH_MIN = 0.010;
 export const WIDTH_MAX = 0.034;
-export const WIDTH_TAP = 0.023;
-export const WIDTH_POOL = 0.036;
+export const WIDTH_TAP = 0.030;
+export const WIDTH_POOL = 0.046;
 
 export type Dab = {
   x: number;
@@ -52,12 +52,10 @@ export function circleHit(
   return { x: from.x + dx * t, y: from.y + dy * t };
 }
 
-export function widthForSpeed(pxPerMs: number) {
-  const slow = 0.18;
-  const fast = 1.35;
-  const t = clamp((pxPerMs - slow) / (fast - slow), 0, 1);
-  const eased = t * t * (3 - 2 * t);
-  return WIDTH_MAX - (WIDTH_MAX - WIDTH_MIN) * eased;
+export function widthForSpeed(diametersPerSecond: number) {
+  // At roughly constant flow, a faster stroke deposits less sauce per unit of length.
+  const flow = 0.24 / (0.24 + diametersPerSecond);
+  return Math.sqrt(WIDTH_MIN ** 2 + (WIDTH_MAX ** 2 - WIDTH_MIN ** 2) * flow);
 }
 
 export function pizzaMetrics(size: number) {

@@ -17,6 +17,7 @@ const loading = ref(true);
 const loadError = ref(false);
 const exporting = ref(false);
 const exportError = ref(false);
+const shareIntent = ref('');
 const hasDrawing = computed(() => remaining.value < 1);
 const percentLeft = computed(() => remaining.value === 0 ? 0 : Math.max(1, Math.floor(remaining.value * 100)));
 
@@ -78,6 +79,7 @@ async function finish() {
 
 function startOver() {
   exportError.value = false;
+  shareIntent.value = '';
   scene?.clear();
   hideBottle();
   void begin();
@@ -97,23 +99,26 @@ function downloadImage(blob: Blob) {
   }
 }
 
-function shareOnX() {
-  if (phase.value !== 'finished' || exporting.value) return;
+function xShareLink() {
   const intent = new URL('https://x.com/intent/tweet');
-  intent.searchParams.set('text', '#PizzaDoodle\n');
-  intent.searchParams.set('url', window.location.origin + window.location.pathname);
-  const link = document.createElement('a');
-  link.href = intent.href;
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  link.click();
+  const page = document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.href
+    ?? new URL(window.location.pathname, window.location.origin).href;
+  intent.searchParams.set('text', `#PizzaDoodle\n${page}`);
+  return intent.href;
 }
 
-async function exportImage() {
+function shareOnX() {
+  if (!scene || phase.value !== 'finished' || exporting.value) return;
+  void exportImage('share');
+  window.open(xShareLink(), '_blank', 'noopener,noreferrer');
+}
+
+async function exportImage(action: 'download' | 'share') {
   const currentScene = scene;
   if (!currentScene || phase.value !== 'finished' || exporting.value) return;
 
   exportError.value = false;
+  shareIntent.value = '';
   exporting.value = true;
   try {
     if (new URLSearchParams(window.location.search).get('save') === 'fail') {
@@ -122,6 +127,7 @@ async function exportImage() {
     const blob = await currentScene.exportPng();
     if (scene !== currentScene) return;
     downloadImage(blob);
+    if (action === 'share') shareIntent.value = xShareLink();
   } catch {
     exportError.value = true;
   } finally {
@@ -133,7 +139,7 @@ onMounted(() => {
   void mountScene();
 });
 
-watch(phase, async () => {
+watch([phase, shareIntent], async () => {
   await nextTick();
   scene?.layout();
 });
@@ -160,8 +166,8 @@ onBeforeUnmount(() => {
         <button type="button" class="pill" @click="mountScene">{{ translate('retry') }}</button>
       </div>
       <template v-if="phase === 'drawing'">
-        <span v-if="remaining > 0" class="screen-reader-only">{{ translate('ketchupRemaining', { n: percentLeft }) }}</span>
-        <p v-else class="playfield-note" role="status">{{ translate('outOfKetchup') }}</p>
+        <span v-if="remaining > 0" class="screen-reader-only">{{ translate('sauceRemaining', { n: percentLeft }) }}</span>
+        <p v-else class="playfield-note" role="status">{{ translate('outOfSauce') }}</p>
         <Transition name="squeeze">
           <div
             v-if="squeeze"
@@ -170,7 +176,10 @@ onBeforeUnmount(() => {
             :style="{ left: squeeze.x + 'px', top: squeeze.y + 'px', '--fill': remaining * 100 + '%' }"
             aria-hidden="true"
           >
-            <span class="bottle-body"><span class="bottle-fill"></span></span>
+            <span class="bottle-body">
+              <span class="bottle-fill"></span>
+              <span class="bottle-label">Marinara</span>
+            </span>
             <span class="bottle-collar"></span>
             <span class="bottle-nozzle"></span>
             <span v-if="remaining > 0" class="bottle-drop"></span>
@@ -194,9 +203,9 @@ onBeforeUnmount(() => {
           :title="translate('downloadPng')"
           :disabled="exporting"
           :aria-busy="exporting"
-          @click="exportImage"
+          @click="exportImage('download')"
         >
-          <svg class="download-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M12 4v11" />
             <path d="m7 10 5 5 5-5" />
             <path d="M5 19h14" />
@@ -204,22 +213,30 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
-          class="pill primary icon-button share-button"
+          class="pill icon-button share-button"
           :aria-label="translate('shareOnX')"
           :title="translate('shareOnX')"
           :disabled="exporting"
           @click="shareOnX"
         >
-          <span class="x-icon" aria-hidden="true">𝕏</span>
+          <svg class="x-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M18.9 1.15h3.68l-8.04 9.19L24 22.85h-7.41l-5.8-7.59-6.64 7.59H.47l8.6-9.84L0 1.15h7.59l5.25 6.94 6.06-6.94Zm-1.29 19.5h2.04L6.49 3.24H4.3l13.31 17.41Z" />
+          </svg>
         </button>
       </div>
-      <div v-if="phase === 'finished'" class="result-note">
+      <div v-if="shareIntent" class="share-fallback" role="status">
+        <p>{{ translate('shareDownloaded') }}</p>
+        <a :href="shareIntent" class="follow-link" target="_blank" rel="noopener noreferrer">
+          {{ translate('shareOnX') }}
+        </a>
+      </div>
+      <div v-if="phase === 'finished' && !shareIntent" class="result-note">
         <p>{{ translate('dragToRotate') }}</p>
         <a :href="FOLLOW_URL" class="follow-link" target="_blank" rel="noopener noreferrer">
           {{ translate('followOnX') }}
         </a>
       </div>
-      <div v-else class="bar">
+      <div v-if="phase !== 'finished'" class="bar">
         <button v-if="phase === 'ready'" type="button" class="pill primary start" @click="begin">{{ translate('start') }}</button>
         <template v-else>
           <button type="button" class="pill draw-reset" :disabled="!hasDrawing" @click="startOver">{{ translate('reset') }}</button>
@@ -236,8 +253,14 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex;
   flex: 1;
+  width: min(100%, calc(var(--stage-height) * 11 / 16));
   min-width: 0;
+  min-height: var(--stage-height);
   background: #8d5e40;
+}
+
+@media (max-width: 600px) and (orientation: portrait) {
+  .stage { width: 100%; }
 }
 
 .playfield {
@@ -290,8 +313,8 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   left: 0;
   z-index: 2;
   display: grid;
-  gap: 14px;
-  padding: 18px 16px max(20px, env(safe-area-inset-bottom));
+  gap: 10px;
+  padding: 12px 14px max(16px, env(safe-area-inset-bottom));
   background: transparent;
   color: #fff8ec;
   text-align: center;
@@ -305,10 +328,19 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   flex-wrap: wrap;
   justify-content: center;
   align-items: center;
-  column-gap: 12px;
-  font-size: 1rem;
+  gap: 6px 10px;
+  font-size: 0.92rem;
   font-weight: 700;
   text-shadow: 0 1px 2px rgb(56 37 28 / 45%);
+}
+
+.share-fallback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 10px;
+  font-size: 0.875rem;
 }
 
 .follow-link {
@@ -331,7 +363,9 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   display: flex;
   justify-content: center;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  width: min(100%, 340px);
+  justify-self: center;
 }
 
 .pill {
@@ -357,45 +391,51 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   color: #fff;
 }
 
-.draw-reset {
-  min-width: clamp(112px, 30vw, 156px);
-  padding: 0 28px;
+.draw-reset,
+.draw-done {
+  flex: 1;
+  min-width: 0;
+  padding: 0 12px;
 }
 
-.draw-done {
-  min-width: clamp(168px, 46vw, 220px);
-  padding: 0 36px;
-}
+.draw-done { flex: 1.45; }
 
 .start {
-  min-width: min(320px, 86vw);
+  width: 100%;
+  min-width: 0;
   min-height: 48px;
-  padding: 0 40px;
+  padding: 0 12px;
   font-size: 1.32rem;
 }
 
 .pill:disabled { opacity: 0.55; }
 
 .icon-button {
-  width: clamp(96px, 28vw, 148px);
+  flex: 1;
+  min-width: 0;
   min-height: 46px;
   padding: 0;
 }
 
 .share-button {
-  width: auto;
-  min-width: clamp(112px, 30vw, 156px);
-  padding: 0 28px;
+  flex: 1.15;
+  background: #fff;
+  color: #161616;
 }
 
-.reset-icon,
 .x-icon {
+  width: 24px;
+  height: 24px;
+  fill: currentColor;
+}
+
+.reset-icon {
   font-family: "Segoe UI Symbol", "Arial Unicode MS", sans-serif;
   font-size: 32px;
   line-height: 1;
 }
 
-.download-icon {
+.action-icon {
   width: 30px;
   height: 30px;
   fill: none;
@@ -455,7 +495,21 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   inset: auto 0 0;
   height: var(--fill);
   border-radius: 45% 50% 0 0 / 4px 4px 0 0;
-  background: linear-gradient(90deg, #a91913, #e34531 42%, #ab2015);
+  background: linear-gradient(90deg, #94221a, #ce492c 42%, #9e2c1a);
+}
+
+.bottle-label {
+  position: absolute;
+  z-index: 1;
+  inset: auto 0 34%;
+  padding: 3px 0;
+  background: #fff0d6;
+  color: #652d20;
+  font-size: clamp(5px, 1.4vw, 7px);
+  font-weight: 700;
+  line-height: 1;
+  text-align: center;
+  text-transform: uppercase;
 }
 
 .bottle-body::after {
@@ -496,7 +550,7 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
   height: 7px;
   transform: translateX(-50%);
   border-radius: 50%;
-  background: radial-gradient(at 38% 28%, #ff7959, #a9231b 78%);
+  background: radial-gradient(at 38% 28%, #e16c47, #942b1b 78%);
 }
 
 .squeeze-leave-active { transition: opacity 110ms ease-out; }
@@ -507,7 +561,7 @@ canvas:focus-visible { outline: 2px solid #fff5e8; outline-offset: -3px; }
 }
 
 .bar :focus-visible,
-.result-note a:focus-visible {
+.controls a:focus-visible {
   outline: 2px solid #fff5e8;
   outline-offset: 3px;
 }
